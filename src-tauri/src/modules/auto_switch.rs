@@ -343,7 +343,7 @@ pub fn is_limited_4h_only(quota: &QuotaData) -> bool {
             .any(|m| m.name.to_lowercase().contains("gemini-4-hydrogen"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct SmartBucketMetrics {
     pub rem: f64,
     pub hours_left: f64,
