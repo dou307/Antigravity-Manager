@@ -1,11 +1,10 @@
 import { useState, useMemo } from 'react';
-import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag } from 'lucide-react';
-import { Account, ActiveClientsStatus, getAccountTier } from '../../types/account';
-import { isAccountAbnormal } from '../../utils/accountStatus';
-import { extractGroupQuotaPercentage, findQuotaModel } from '../../config/modelConfig';
+import { TrendingUp, ArrowRightLeft, Zap, Laptop, Code2, Terminal, Blocks, Tag, Check } from 'lucide-react';
+import { Account, ActiveClientsStatus } from '../../types/account';
 import { useTranslation } from 'react-i18next';
 import { ClientTarget } from '../../utils/dashboardGreeting';
 import { parseTags } from '../../utils/tagUtils';
+import { pickBestAccountsForDashboard, SmartAccountEval } from '../../utils/smartAccountScore';
 
 interface BestAccountsProps {
     accounts: Account[];
@@ -14,45 +13,20 @@ interface BestAccountsProps {
     selectedClient?: ClientTarget;
     onSelectClient?: (client: ClientTarget) => void;
     onSwitch?: (accountId: string, targetIde?: string) => void;
+    thresholdPct?: number;
 }
 
 type TargetIdeType = ClientTarget;
 
-/** 提取指定模型类别在当前 5h 窗口内的最关键可用配额百分比 */
-function get5HourQuota(
-    category: 'gemini' | 'claude',
-    account: Account
-): number {
-    if (category === 'claude') {
-        const hasClaude = account.quota?.models?.some(m => {
-            const n = (m?.name || '').toLowerCase();
-            return !n.includes('-disabled') && !n.endsWith('_disabled') && !(m as any)?.disabled && (n.startsWith('claude') || n.startsWith('gpt'));
-        });
-        if (!hasClaude) return 0;
+function formatResetCountdown(hoursLeft: number): string {
+    if (!Number.isFinite(hoursLeft) || hoursLeft <= 0) return '';
+    if (hoursLeft < 1) {
+        return `${Math.max(1, Math.round(hoursLeft * 60))}m`;
     }
-
-    const weeklyGroup = extractGroupQuotaPercentage(account.quota, category, 'weekly');
-    // 周额度耗尽熔断保护
-    if (weeklyGroup !== null && weeklyGroup <= 5) {
-        return 0;
+    if (hoursLeft < 24) {
+        return `${hoursLeft.toFixed(1)}h`;
     }
-
-    const fiveHourGroup = extractGroupQuotaPercentage(account.quota, category, '5h');
-    if (fiveHourGroup !== null) {
-        return fiveHourGroup;
-    }
-
-    if (category === 'gemini') {
-        const pro5h = findQuotaModel(account.quota?.models, 'gemini-pro')?.percentage ?? null;
-        if (pro5h !== null) return pro5h;
-        const flash5h = findQuotaModel(account.quota?.models, 'gemini-flash')?.percentage ?? null;
-        if (flash5h !== null) return flash5h;
-    } else {
-        const claude5h = findQuotaModel(account.quota?.models, 'claude')?.percentage ?? null;
-        if (claude5h !== null) return claude5h;
-    }
-
-    return 0;
+    return `${(hoursLeft / 24).toFixed(1)}d`;
 }
 
 function BestAccounts({
@@ -62,9 +36,10 @@ function BestAccounts({
     selectedClient,
     onSelectClient,
     onSwitch,
+    thresholdPct = 20,
 }: BestAccountsProps) {
     const { t } = useTranslation();
-    const [internalTargetIde, setInternalTargetIde] = useState<TargetIdeType>('classic');
+    const [internalTargetIde, setInternalTargetIde] = useState<TargetIdeType>('agy');
     const targetIde = selectedClient ?? internalTargetIde;
     const handleSelectTarget = (next: TargetIdeType) => {
         if (onSelectClient) {
@@ -101,7 +76,7 @@ function BestAccounts({
         },
     ];
 
-    // 获取当前所选目标客户端当前已生效的账号 ID，推荐时智能排除
+    // 获取当前所选目标客户端当前已生效的账号 ID
     const currentTargetAccountId = useMemo(() => {
         switch (targetIde) {
             case 'classic':
@@ -115,85 +90,14 @@ function BestAccounts({
         }
     }, [targetIde, activeClients, currentAccountId]);
 
-    // 1. 获取按“付费账号优先 + 5h 内最多”排序的候选账号（严格过滤异常/封禁/403/验证阻断，且目标模型家族未被冻结）
-    const geminiSorted = useMemo(() => {
-        return accounts
-            .filter(a => (
-                a.id !== currentTargetAccountId
-                && !a.disabled
-                && !isAccountAbnormal(a)
-                && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('gemini')))
-            ))
-            .map(a => {
-                const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
-                const quotaVal = get5HourQuota('gemini', a);
+    // 使用与 Rust 后端完全一致的 Magpie Pace + 周额度 + Jio 4H 降权评分挑选最佳账号
+    const { overallBest, bestGemini, bestClaude, isCurrentAlreadyBest } = useMemo(
+        () => pickBestAccountsForDashboard(accounts, currentTargetAccountId, thresholdPct),
+        [accounts, currentTargetAccountId, thresholdPct]
+    );
 
-                // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序
-                const rankScore = (isPaid ? 1000 : 0) + quotaVal;
-
-                return {
-                    ...a,
-                    tier,
-                    isPaid,
-                    quotaVal,
-                    rankScore,
-                };
-            })
-            .filter(a => a.quotaVal > 0)
-            .sort((a, b) => b.rankScore - a.rankScore);
-    }, [accounts, currentTargetAccountId]);
-
-    const claudeSorted = useMemo(() => {
-        return accounts
-            .filter(a => (
-                a.id !== currentTargetAccountId
-                && !a.disabled
-                && !isAccountAbnormal(a)
-                && !(a.forbidden_models && a.forbidden_models.some(m => m.toLowerCase().includes('claude')))
-            ))
-            .map(a => {
-                const tier = getAccountTier(a);
-                const isPaid = tier === 'ultra' || tier === 'pro' || tier === 'plus';
-                const quotaVal = get5HourQuota('claude', a);
-
-                // 付费账号享有显著阶梯优先级 (+1000)，同梯队内按 5h 内可用配额从多到少排序
-                const rankScore = (isPaid ? 1000 : 0) + quotaVal;
-
-                return {
-                    ...a,
-                    tier,
-                    isPaid,
-                    quotaVal,
-                    rankScore,
-                };
-            })
-            .filter(a => a.quotaVal > 0)
-            .sort((a, b) => b.rankScore - a.rankScore);
-    }, [accounts, currentTargetAccountId]);
-
-    let bestGemini = geminiSorted[0];
-    let bestClaude = claudeSorted[0];
-
-    // 2. 如果推荐是同一个账号，且有其他选择，寻找最优的"不同账号"组合
-    if (bestGemini && bestClaude && bestGemini.id === bestClaude.id) {
-        const nextGemini = geminiSorted[1];
-        const nextClaude = claudeSorted[1];
-
-        const scoreA = bestGemini.rankScore + (nextClaude?.rankScore || 0);
-        const scoreB = (nextGemini?.rankScore || 0) + bestClaude.rankScore;
-
-        if (nextClaude && (!nextGemini || scoreA >= scoreB)) {
-            bestClaude = nextClaude;
-        } else if (nextGemini) {
-            bestGemini = nextGemini;
-        }
-    }
-
-    const bestGeminiRender = bestGemini ? { ...bestGemini, geminiQuota: bestGemini.quotaVal } : undefined;
-    const bestClaudeRender = bestClaude ? { ...bestClaude, claudeQuota: bestClaude.quotaVal } : undefined;
-
-    const currentTargetName = clientTargets.find(t => t.key === targetIde)?.label || t('accounts.client_classic', '经典款');
+    const currentTargetName =
+        clientTargets.find(item => item.key === targetIde)?.label || t('accounts.client_cli', 'CLI');
 
     const renderAccountTags = (customLabel?: string) => {
         const tags = parseTags(customLabel);
@@ -220,6 +124,45 @@ function BestAccounts({
             </div>
         );
     };
+
+    const renderStatusBadges = (ev: SmartAccountEval, category: 'gemini' | 'claude') => {
+        const isCurrent = Boolean(currentTargetAccountId && ev.account.id === currentTargetAccountId);
+        const isWeekLow = category === 'gemini' ? ev.weekLow : ev.claudeWeekLow;
+        const isShortLow = category === 'gemini' ? ev.shortLow : ev.claudeShortLow;
+        return (
+            <span className="inline-flex items-center gap-1 ml-1.5">
+                {isCurrent && (
+                    <span className="px-1.5 py-0.2 rounded bg-emerald-600/15 dark:bg-emerald-400/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                        {t('dashboard.current_active_badge', '当前')}
+                    </span>
+                )}
+                {ev.limited4hOnly && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                        {t('dashboard.limited_4h_badge', '仅4H')}
+                    </span>
+                )}
+                {!ev.limited4hOnly && isWeekLow && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                        {t('dashboard.week_low_badge', '周低')}
+                    </span>
+                )}
+                {!ev.limited4hOnly && !isWeekLow && isShortLow && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                        {t('dashboard.short_low_badge', '5h低')}
+                    </span>
+                )}
+            </span>
+        );
+    };
+
+    const isGeminiCurrent = Boolean(
+        bestGemini && currentTargetAccountId && bestGemini.account.id === currentTargetAccountId
+    );
+    const isClaudeCurrent = Boolean(
+        bestClaude && currentTargetAccountId && bestClaude.account.id === currentTargetAccountId
+    );
+
+    const weeklyPrefix = t('dashboard.mini_view_weekly_short', '周');
 
     return (
         <div className="bg-white dark:bg-[#15161b] rounded-2xl p-5 shadow-sm dark:shadow-xl dark:shadow-black/40 border border-gray-100 dark:border-white/[0.10] h-full flex flex-col hover:shadow-md transition-shadow">
@@ -256,109 +199,171 @@ function BestAccounts({
             </div>
 
             <div className="space-y-2 flex-1">
-                {/* Gemini 最佳 */}
-                {bestGeminiRender && (
+                {/* Gemini 最佳（Magpie Pace 综合优先） */}
+                {bestGemini && (
                     <div className="flex items-center justify-between p-2.5 bg-green-50 dark:bg-emerald-500/[0.08] rounded-xl border border-green-100 dark:border-emerald-500/30">
                         <div className="flex-1 min-w-0">
-                            <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold mb-0.5">{t('dashboard.for_gemini')}</div>
-                            <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestGeminiRender.email}>
-                                {bestGeminiRender.email}
+                            <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-semibold mb-0.5 flex items-center flex-wrap">
+                                <span>{t('dashboard.for_gemini')}</span>
+                                {renderStatusBadges(bestGemini, 'gemini')}
                             </div>
-                            {renderAccountTags(bestGeminiRender.custom_label)}
+                            <div
+                                className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate"
+                                title={bestGemini.account.email}
+                            >
+                                {bestGemini.account.email}
+                            </div>
+                            <div className="text-[11px] text-gray-500 dark:text-zinc-400 font-mono tabular-nums mt-0.5 truncate">
+                                {`5h ${bestGemini.gem5h.pct}% · pace ${bestGemini.gemWeekly.pace.toFixed(1)}${
+                                    formatResetCountdown(bestGemini.gemWeekly.hoursLeft)
+                                        ? ` · ${formatResetCountdown(bestGemini.gemWeekly.hoursLeft)}`
+                                        : ''
+                                }`}
+                            </div>
+                            {renderAccountTags(bestGemini.account.custom_label)}
                         </div>
-                        <div className="ml-2 flex items-center gap-2">
-                            <div className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">
-                                {bestGeminiRender.geminiQuota}%
+                        <div className="ml-2 flex items-center gap-2 shrink-0">
+                            <div
+                                className={`px-2.5 py-0.5 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs border ${
+                                    bestGemini.weekLow || bestGemini.limited4hOnly
+                                        ? 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40'
+                                        : 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:border-emerald-500/40'
+                                }`}
+                                title={`Weekly ${bestGemini.gemWeekly.pct}% | 5h ${bestGemini.gem5h.pct}% | Pace ${bestGemini.gemWeekly.pace.toFixed(2)} | Score ${bestGemini.score.toFixed(2)}`}
+                            >
+                                {`${weeklyPrefix} ${bestGemini.gemWeekly.pct}%`}
                             </div>
-                            {onSwitch && (
-                                <button
-                                    type="button"
-                                    onClick={() => onSwitch(bestGeminiRender.id, targetIde)}
-                                    className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                                    aria-label={t('dashboard.switch_this_to_target', { target: currentTargetName })}
-                                    title={t('dashboard.switch_this_to_target', { target: currentTargetName })}
-                                >
-                                    <ArrowRightLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                                </button>
-                            )}
+                            {onSwitch &&
+                                (isGeminiCurrent ? (
+                                    <span
+                                        className="p-1.5 rounded-lg text-emerald-600 dark:text-emerald-400"
+                                        title={t('dashboard.already_active_on_target', {
+                                            target: currentTargetName,
+                                            defaultValue: `当前已生效于 ${currentTargetName}`,
+                                        })}
+                                    >
+                                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </span>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        onClick={() => onSwitch(bestGemini.account.id, targetIde)}
+                                        className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                        aria-label={t('dashboard.switch_this_to_target', {
+                                            target: currentTargetName,
+                                        })}
+                                        title={t('dashboard.switch_this_to_target', {
+                                            target: currentTargetName,
+                                        })}
+                                    >
+                                        <ArrowRightLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </button>
+                                ))}
                         </div>
                     </div>
                 )}
 
-                {/* Claude 最佳 */}
-                {bestClaudeRender && (
+                {/* Claude 最佳（Magpie Pace 独立评估） */}
+                {bestClaude && (
                     <div className="flex items-center justify-between p-2.5 bg-cyan-50 dark:bg-cyan-500/[0.08] rounded-xl border border-cyan-100 dark:border-cyan-500/30">
                         <div className="flex-1 min-w-0">
-                            <div className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold mb-0.5">{t('dashboard.for_claude')}</div>
-                            <div className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate" title={bestClaudeRender.email}>
-                                {bestClaudeRender.email}
+                            <div className="text-[11px] text-cyan-800 dark:text-cyan-300 font-semibold mb-0.5 flex items-center flex-wrap">
+                                <span>{t('dashboard.for_claude')}</span>
+                                {renderStatusBadges(bestClaude, 'claude')}
                             </div>
-                            {renderAccountTags(bestClaudeRender.custom_label)}
+                            <div
+                                className="font-medium text-sm text-gray-900 dark:text-zinc-100 truncate"
+                                title={bestClaude.account.email}
+                            >
+                                {bestClaude.account.email}
+                            </div>
+                            <div className="text-[11px] text-gray-500 dark:text-zinc-400 font-mono tabular-nums mt-0.5 truncate">
+                                {`5h ${bestClaude.cl5h.pct}% · pace ${bestClaude.clWeekly.pace.toFixed(1)}${
+                                    formatResetCountdown(bestClaude.clWeekly.hoursLeft)
+                                        ? ` · ${formatResetCountdown(bestClaude.clWeekly.hoursLeft)}`
+                                        : ''
+                                }`}
+                            </div>
+                            {renderAccountTags(bestClaude.account.custom_label)}
                         </div>
-                        <div className="ml-2 flex items-center gap-2">
-                            <div className="px-2.5 py-0.5 bg-cyan-100 text-cyan-800 border border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/40 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs">
-                                {bestClaudeRender.claudeQuota}%
+                        <div className="ml-2 flex items-center gap-2 shrink-0">
+                            <div
+                                className={`px-2.5 py-0.5 text-xs font-bold font-mono tabular-nums rounded-full shadow-xs border ${
+                                    bestClaude.claudeWeekLow
+                                        ? 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40'
+                                        : 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-500/20 dark:text-cyan-300 dark:border-cyan-500/40'
+                                }`}
+                                title={`Weekly ${bestClaude.clWeekly.pct}% | 5h ${bestClaude.cl5h.pct}% | Pace ${bestClaude.clWeekly.pace.toFixed(2)} | Score ${bestClaude.claudeScore.toFixed(2)}`}
+                            >
+                                {`${weeklyPrefix} ${bestClaude.clWeekly.pct}%`}
                             </div>
-                            {onSwitch && (
-                                <button
-                                    type="button"
-                                    onClick={() => onSwitch(bestClaudeRender.id, targetIde)}
-                                    className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-                                    aria-label={t('dashboard.switch_this_to_target', { target: currentTargetName })}
-                                    title={t('dashboard.switch_this_to_target', { target: currentTargetName })}
-                                >
-                                    <ArrowRightLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                                </button>
-                            )}
+                            {onSwitch &&
+                                (isClaudeCurrent ? (
+                                    <span
+                                        className="p-1.5 rounded-lg text-emerald-600 dark:text-emerald-400"
+                                        title={t('dashboard.already_active_on_target', {
+                                            target: currentTargetName,
+                                            defaultValue: `当前已生效于 ${currentTargetName}`,
+                                        })}
+                                    >
+                                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </span>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        onClick={() => onSwitch(bestClaude.account.id, targetIde)}
+                                        className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white/80 dark:hover:bg-white/10 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                        aria-label={t('dashboard.switch_this_to_target', {
+                                            target: currentTargetName,
+                                        })}
+                                        title={t('dashboard.switch_this_to_target', {
+                                            target: currentTargetName,
+                                        })}
+                                    >
+                                        <ArrowRightLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                                    </button>
+                                ))}
                         </div>
                     </div>
                 )}
 
-                {(!bestGeminiRender && !bestClaudeRender) && (
+                {!bestGemini && !bestClaude && (
                     <div className="text-center py-4 text-gray-400 text-sm">
                         {t('accounts.no_data')}
                     </div>
                 )}
             </div>
 
-            {(bestGeminiRender || bestClaudeRender) && onSwitch && (
+            {overallBest && onSwitch && (
                 <div className="mt-auto pt-3">
-                    <button
-                        type="button"
-                        className="w-full px-3 py-2 bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shadow-md shadow-blue-900/30 dark:shadow-blue-950/50 flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
-                        onClick={() => {
-                            let targetId: string | undefined;
-                            if (!bestGeminiRender) {
-                                targetId = bestClaudeRender?.id;
-                            } else if (!bestClaudeRender) {
-                                targetId = bestGeminiRender.id;
-                            } else {
-                                const geminiIsPaid = bestGeminiRender.isPaid;
-                                const claudeIsPaid = bestClaudeRender.isPaid;
-
-                                // 1. 付费梯队绝对优先 (Pro/Ultra 优先于 Free)
-                                if (claudeIsPaid && !geminiIsPaid) {
-                                    targetId = bestClaudeRender.id;
-                                } else if (!claudeIsPaid && geminiIsPaid) {
-                                    targetId = bestGeminiRender.id;
-                                } else {
-                                    // 2. 同梯队内，优选 5h 配额最高者
-                                    if (bestClaudeRender.claudeQuota > bestGeminiRender.geminiQuota) {
-                                        targetId = bestClaudeRender.id;
-                                    } else {
-                                        targetId = bestGeminiRender.id;
-                                    }
-                                }
-                            }
-
-                            if (onSwitch && targetId) {
-                                onSwitch(targetId, targetIde);
-                            }
-                        }}
-                    >
-                        <Zap className="w-3.5 h-3.5" />
-                        <span>{t('dashboard.switch_best_to_target', { target: currentTargetName })}</span>
-                    </button>
+                    {isCurrentAlreadyBest ? (
+                        <button
+                            type="button"
+                            disabled
+                            className="w-full px-3 py-2 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 text-xs font-semibold rounded-xl flex items-center justify-center gap-1.5 cursor-default"
+                            title={`${overallBest.account.email} | Weekly ${overallBest.gemWeekly.pct}% | Pace ${overallBest.gemWeekly.pace.toFixed(2)} | Score ${overallBest.score.toFixed(2)}`}
+                        >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>
+                                {t('dashboard.already_best_for_target', {
+                                    target: currentTargetName,
+                                    defaultValue: `当前已是 ${currentTargetName} 最佳账号`,
+                                })}
+                            </span>
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            className="w-full px-3 py-2 bg-blue-600 hover:bg-blue-500 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all cursor-pointer shadow-md shadow-blue-900/30 dark:shadow-blue-950/50 flex items-center justify-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+                            title={`${overallBest.account.email} | Weekly ${overallBest.gemWeekly.pct}% | Pace ${overallBest.gemWeekly.pace.toFixed(2)} | Score ${overallBest.score.toFixed(2)}`}
+                            onClick={() => onSwitch(overallBest.account.id, targetIde)}
+                        >
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>
+                                {t('dashboard.switch_best_to_target', { target: currentTargetName })}
+                            </span>
+                        </button>
+                    )}
                 </div>
             )}
         </div>
@@ -366,4 +371,3 @@ function BestAccounts({
 }
 
 export default BestAccounts;
-

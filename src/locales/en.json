@@ -243,6 +243,12 @@
         "go_switch_account": "Go to Switch Account",
         "switch_best_to_target": "Switch Best Account to {{target}}",
         "switch_this_to_target": "Switch this account to {{target}}",
+        "current_active_badge": "Active",
+        "limited_4h_badge": "4H Only",
+        "week_low_badge": "Wk Low",
+        "short_low_badge": "5h Low",
+        "already_active_on_target": "Currently active on {{target}}",
+        "already_best_for_target": "Already Best Account for {{target}}",
         "account_pool": "Account Pool"
     },
     "accounts": {

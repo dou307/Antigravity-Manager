@@ -2,7 +2,7 @@ import type { Account, ActiveClientsStatus } from '../types/account';
 
 export type ClientTarget = 'classic' | 'ide' | 'agy' | 'acp';
 
-const CLIENT_ORDER: ClientTarget[] = ['classic', 'ide', 'agy', 'acp'];
+const CLIENT_ORDER: ClientTarget[] = ['agy', 'classic', 'ide', 'acp'];
 
 export function getClientAccountId(
     target: ClientTarget,
@@ -28,7 +28,7 @@ export function resolveInitialClientTarget(activeClients?: ActiveClientsStatus):
             return target;
         }
     }
-    return 'classic';
+    return 'agy';
 }
 
 /** Resolve the displayed Account for a client target, falling back to `fallbackAccount` for Classic. */

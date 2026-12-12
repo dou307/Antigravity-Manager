@@ -954,6 +954,7 @@ function Dashboard() {
                         selectedClient={selectedClient}
                         onSelectClient={handleSelectClient}
                         onSwitch={handleSwitch}
+                        thresholdPct={config?.classic_auto_switch?.threshold_percentage ?? 20}
                     />
                 </div>
 

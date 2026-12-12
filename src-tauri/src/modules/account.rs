@@ -4605,6 +4605,7 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
     if let Some((ref c_id, ref c_email)) = cli_file_acc {
         if index.current_target_ide.as_deref() == Some("agy")
             || index.current_agy_account_id.as_deref() == Some(c_id)
+            || crate::modules::integration::has_t3_code_antigravity_profile()
         {
             status.agy_account_id = Some(c_id.clone());
             status.agy_email = Some(c_email.clone());

@@ -47,10 +47,14 @@ assertEqual(
     'triyudan354313'
 );
 
-// resolveInitialClientTarget
-assertEqual(resolveInitialClientTarget(undefined), 'classic');
+// resolveInitialClientTarget (CLI / agy preferred for headless & T3 Code workflows)
+assertEqual(resolveInitialClientTarget(undefined), 'agy');
 assertEqual(resolveInitialClientTarget({ ide_account_id: 'a2' }), 'ide');
 assertEqual(resolveInitialClientTarget({ agy_account_id: 'a3', acp_account_id: 'a4' }), 'agy');
+assertEqual(
+    resolveInitialClientTarget({ classic_account_id: 'a1', agy_account_id: 'a3' }),
+    'agy'
+);
 assertEqual(
     resolveInitialClientTarget({ classic_account_id: 'a1', ide_account_id: 'a2' }),
     'classic'

@@ -763,19 +763,23 @@ pub async fn check_and_auto_switch_classic(
         return Ok(None);
     }
 
-    // 3. 获取当前生效的账号 ID
+    // 3. 获取当前生效的账号 ID（兼容用户通过 CLI / agy 手动切号，避免被旧 classic 记录遮蔽）
     let status = account::detect_active_clients_status()?;
-    let current_classic_id = if classic_running {
-        status.classic_account_id
+    let index_meta = account::load_account_index().ok();
+    let last_target = index_meta
+        .as_ref()
+        .and_then(|idx| idx.current_target_ide.as_deref());
+    let prefer_agy = last_target == Some("agy") || !classic_running;
+    let current_classic_id = if prefer_agy {
+        status
+            .agy_account_id
+            .or(status.classic_account_id)
+            .or_else(|| index_meta.as_ref().and_then(|idx| idx.current_account_id.clone()))
     } else {
         status
             .classic_account_id
             .or(status.agy_account_id)
-            .or_else(|| {
-                account::load_account_index()
-                    .ok()
-                    .and_then(|idx| idx.current_account_id)
-            })
+            .or_else(|| index_meta.as_ref().and_then(|idx| idx.current_account_id.clone()))
     };
     let Some(current_classic_id) = current_classic_id else {
         return Ok(None);
@@ -978,11 +982,16 @@ pub async fn check_and_auto_switch_classic(
         None => crate::modules::integration::SystemManager::Headless,
     };
 
-    if classic_running {
+    if classic_running && last_target != Some("agy") {
         account::switch_account(&candidate.id, Some("classic"), &integration_mgr).await?;
+        if t3_active {
+            let _ = account::set_current_account_id_with_target(&candidate.id, Some("agy"));
+            let _ = account::set_current_account_id_with_target(&candidate.id, Some("classic"));
+        }
     } else {
         account::switch_account(&candidate.id, Some("agy"), &integration_mgr).await?;
         let _ = account::set_current_account_id_with_target(&candidate.id, Some("classic"));
+        let _ = account::set_current_account_id_with_target(&candidate.id, Some("agy"));
     }
 
     // 8. 更新状态与快照

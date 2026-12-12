@@ -241,6 +241,12 @@
         "go_switch_account": "前往切换账号",
         "switch_best_to_target": "一键切换最佳账号到 {{target}}",
         "switch_this_to_target": "一键将此账号切换到 {{target}}",
+        "current_active_badge": "当前",
+        "limited_4h_badge": "仅4H",
+        "week_low_badge": "周低",
+        "short_low_badge": "5h低",
+        "already_active_on_target": "当前已生效于 {{target}}",
+        "already_best_for_target": "当前已是 {{target}} 最佳账号",
         "account_pool": "账号池"
     },
     "accounts": {
