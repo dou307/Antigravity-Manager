@@ -2458,6 +2458,119 @@ fn ensure_file_credentials_flushed(account: &crate::models::Account) {
     }
 }
 
+/// 检查本机是否配置了 T3 Code 的 Antigravity ACP 隔离目录 (~/.t3/userdata/providers/antigravity/*/antigravity-acp)
+pub fn has_t3_code_antigravity_profile() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let t3_root = home
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    let Ok(entries) = std::fs::read_dir(&t3_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.path().join("antigravity-acp").is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 原子写入本地 OAuth 凭据文件，避免并发读写截断
+fn atomic_write_credential_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let tmp_path = path.with_extension("tmp");
+    std::fs::write(&tmp_path, content).map_err(|e| format!("write tmp failed: {}", e))?;
+    if let Err(_rename_err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        std::fs::write(path, content).map_err(|e| format!("fallback write failed: {}", e))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 同步 Antigravity OAuth 凭据到 T3 Code 隔离目录（以及已存在的 ~/.gemini/antigravity-cli）
+pub(crate) fn sync_t3_code_credentials(
+    home: &std::path::Path,
+    account: &crate::models::Account,
+    sync_agy_cli_already_done: bool,
+) {
+    let t3_root = home
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
+    if !t3_root.is_dir() {
+        return;
+    }
+
+    let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
+        account.token.expiry_timestamp / 1000
+    } else {
+        account.token.expiry_timestamp
+    };
+    let expiry_datetime =
+        chrono::DateTime::from_timestamp(expiry_secs, 0).unwrap_or_else(chrono::Utc::now);
+    let expiry_str = expiry_datetime.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+
+    let payload = serde_json::json!({
+        "token": {
+            "access_token": account.token.access_token,
+            "token_type": "Bearer",
+            "refresh_token": account.token.refresh_token,
+            "expiry": expiry_str,
+            "expires_in": 3599,
+        },
+        "auth_method": "consumer",
+        "id_token_email": account.email,
+        "id_token": account.token.id_token,
+    });
+    let Ok(json_str) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+
+    let mut synced = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&t3_root) {
+        for entry in entries.flatten() {
+            let acp_dir = entry.path().join("antigravity-acp");
+            if acp_dir.is_dir() {
+                let dst = acp_dir.join("antigravity-oauth-token");
+                if let Err(e) = atomic_write_credential_file(&dst, &json_str) {
+                    crate::modules::logger::log_warn(&format!(
+                        "[T3Sync] Failed to write {}: {}",
+                        dst.display(),
+                        e
+                    ));
+                } else {
+                    synced += 1;
+                }
+            }
+        }
+    }
+
+    // 当本机装有 T3 Code 且已存在 ~/.gemini/antigravity-cli 时，也一并保持 agy CLI 凭据一致
+    if !sync_agy_cli_already_done {
+        let cli_dir = home.join(".gemini").join("antigravity-cli");
+        if cli_dir.is_dir() {
+            let cli_dst = cli_dir.join("antigravity-oauth-token");
+            let _ = atomic_write_credential_file(&cli_dst, &json_str);
+        }
+    }
+
+    if synced > 0 {
+        crate::modules::logger::log_info(&format!(
+            "[T3Sync] Synced Antigravity OAuth credentials for {} to {} T3 Code profile(s)",
+            account.email, synced
+        ));
+    }
+}
+
 /// 辅助方法：同步写入本地文件凭据 (~/.gemini/antigravity-cli/antigravity-oauth-token 以及 ~/.gemini/oauth_creds.json)
 /// 用于在 SSH 会话、容器环境或无系统 Keyring / D-Bus 的场景下保障 CLI/工具的凭据兼容性
 fn write_to_file_credentials(
@@ -2468,7 +2581,9 @@ fn write_to_file_credentials(
         Some(h) => h,
         None => return Err("Failed to resolve user home directory".to_string()),
     };
-    write_to_file_credentials_to_dir(&home.join(".gemini"), account, sync_agy_cli)
+    let res = write_to_file_credentials_to_dir(&home.join(".gemini"), account, sync_agy_cli);
+    sync_t3_code_credentials(&home, account, sync_agy_cli);
+    res
 }
 
 /// 辅助方法：从指定目录的本地文件凭据读取 Token 作为跨平台回退
